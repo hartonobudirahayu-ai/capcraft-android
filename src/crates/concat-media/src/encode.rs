@@ -721,6 +721,20 @@ enum Attempt {
     Component(&'static str),
 }
 
+/// Whether `encoder_name` is left to put its headers in the stream, for the
+/// muxer to take from the first packet, and not asked for them up front.
+///
+/// MediaCodec has none to give until it has encoded something, so FFmpeg's
+/// wrapper, asked up front, encodes a picture of its own, ends the stream and
+/// flushes the codec to begin again. What a codec does after that is its
+/// vendor's. A file from one phone began without a keyframe, its first a
+/// frame short of two seconds in, as if the group of pictures the wrapper's
+/// own began went on (#45); and Android's own H.264 encoder took one frame
+/// more and never another.
+fn headers_in_the_stream(encoder_name: &str) -> bool {
+    matches!(encoder_name, "h264_mediacodec" | "hevc_mediacodec")
+}
+
 /// The ways to ask `encoder_name`, in order.
 fn attempts(encoder_name: &str) -> &'static [Attempt] {
     use Attempt::*;
@@ -791,11 +805,68 @@ fn open_video(
     global_header: bool,
     attempt: Attempt,
 ) -> Result<(encoder::video::Encoder, Pixel)> {
+    let family = Family::of(encoder_name);
+    let pixel_format =
+        alpha_pixel_format(encoder_name).unwrap_or_else(|| family.pixel_format(options.ten_bit));
+    match open_video_with_pixel(
+        encoder_name,
+        codec,
+        path,
+        (width, height),
+        rate,
+        options,
+        tags,
+        hdr,
+        global_header,
+        attempt,
+        pixel_format,
+    ) {
+        Ok(opened) => Ok(opened),
+        // Some Android MediaCodec components (older OMX hardware and
+        // OMX.google.h264.encoder) accept planar YUV420P only and refuse NV12.
+        Err(first)
+            if family == Family::MediaCodec && !options.ten_bit && pixel_format == Pixel::NV12 =>
+        {
+            open_video_with_pixel(
+                encoder_name,
+                codec,
+                path,
+                (width, height),
+                rate,
+                options,
+                tags,
+                hdr,
+                global_header,
+                attempt,
+                Pixel::YUV420P,
+            )
+            .or(Err(first))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_video_with_pixel(
+    encoder_name: &'static str,
+    codec: ffmpeg::Codec,
+    path: &Path,
+    (width, height): (u32, u32),
+    rate: ffmpeg::Rational,
+    options: &EncodeOptions,
+    tags: (
+        ffmpeg::color::Primaries,
+        ffmpeg::color::TransferCharacteristic,
+        ffmpeg::color::Space,
+    ),
+    hdr: Option<Signal>,
+    global_header: bool,
+    attempt: Attempt,
+    pixel_format: Pixel,
+) -> Result<(encoder::video::Encoder, Pixel)> {
     let pq = hdr == Some(Signal::Pq);
     let family = Family::of(encoder_name);
     let plain = attempt != Attempt::AsAsked;
-    let pixel_format =
-        alpha_pixel_format(encoder_name).unwrap_or_else(|| family.pixel_format(options.ten_bit));
     // ProRes has no rate to steer: its profile is the quality.
     let rated = options.codec.rate_controlled();
     let cbr = rated && options.rate_mode == RateMode::Cbr && options.bitrate_kbps > 0;
@@ -841,7 +912,7 @@ fn open_video(
             (*context).thread_count = i32::from(options.threads);
         }
     }
-    if global_header {
+    if global_header && !headers_in_the_stream(encoder_name) {
         video.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
     }
     if pq {
@@ -2307,6 +2378,23 @@ mod tests {
         assert_eq!(count, FRAMES, "every encoded frame should decode back");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A phone's encoders are never asked for their headers up front: see
+    /// [`headers_in_the_stream`].
+    #[test]
+    fn a_phones_encoders_put_their_headers_in_the_stream() {
+        assert!(headers_in_the_stream("h264_mediacodec"));
+        assert!(headers_in_the_stream("hevc_mediacodec"));
+        for other in [
+            "libx264",
+            "libx265",
+            "h264_videotoolbox",
+            "hevc_nvenc",
+            "prores_ks",
+        ] {
+            assert!(!headers_in_the_stream(other), "{other}");
+        }
     }
 
     #[test]
